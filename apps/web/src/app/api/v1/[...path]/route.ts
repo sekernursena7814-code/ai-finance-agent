@@ -626,7 +626,7 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       "",
       "YASAL UYARI: Bu cikti egitim ve finansal farkindalik amaclidir; profesyonel finansal danismanlik degildir.",
     ];
-    const pdfBuf = buildSimplePdfBuffer(`AI Finance Agent - ${rep.title}`, lines);
+    const pdfBuf = buildSimplePdfBuffer(`AI Finance Agent - ${rep.title}`, lines, m);
     return new NextResponse(new Uint8Array(pdfBuf), {
       status: 200,
       headers: {

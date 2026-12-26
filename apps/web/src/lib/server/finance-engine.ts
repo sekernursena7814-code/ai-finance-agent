@@ -429,7 +429,24 @@ export function runLocalAnalysisPipeline(
   };
 }
 
-export function buildSimplePdfBuffer(title: string, lines: string[]): Buffer {
+export interface PdfReportMetrics {
+  currency: string;
+  total_income_minor: number;
+  total_outflow_minor: number;
+  net_cashflow_minor: number;
+  savings_rate_pct: number;
+  categories: Array<{
+    category_name_tr: string;
+    total_minor: number;
+    share_of_expense_pct: number;
+  }>;
+}
+
+export function buildSimplePdfBuffer(
+  title: string,
+  lines: string[],
+  metrics?: PdfReportMetrics | null
+): Buffer {
   const ascii = (s: string) =>
     s
       .replace(/ğ/g, "g").replace(/Ğ/g, "G")
@@ -441,23 +458,101 @@ export function buildSimplePdfBuffer(title: string, lines: string[]): Buffer {
       .replace(/[()\\]/g, " ")
       .replace(/[^\x20-\x7E]/g, " ");
 
-  const textOps = [
-    "BT",
-    "/F1 16 Tf",
-    "40 780 Td",
-    `(${ascii(title)}) Tj`,
-    "/F1 10 Tf",
-    "0 -24 Td",
-    ...lines.slice(0, 40).flatMap((l) => [`(${ascii(l).slice(0, 95)}) Tj`, "0 -16 Td"]),
-    "ET",
-  ].join("\n");
+  const ops: string[] = [];
 
+  // Dark Navy Header Banner
+  ops.push("0.06 0.09 0.16 rg 0 772 595 70 re f");
+  ops.push("1 1 1 rg BT /F2 16 Tf 40 806 Td (" + ascii(title) + ") Tj ET");
+  ops.push("0.8 0.86 0.95 rg BT /F1 9 Tf 40 788 Td (" + ascii(lines[0] || "") + ") Tj ET");
+
+  // Summary text lines
+  let y = 750;
+  ops.push("0.06 0.09 0.16 rg");
+  for (const line of lines.slice(1, 10)) {
+    ops.push(`BT /F1 9.5 Tf 40 ${y} Td (${ascii(line).slice(0, 92)}) Tj ET`);
+    y -= 14;
+  }
+
+  // Vector Charts (when metrics available)
+  if (metrics) {
+    // --- Chart 1: Vertical Cashflow Bar Chart ---
+    y -= 10;
+    ops.push(`0.06 0.09 0.16 rg BT /F2 11 Tf 40 ${y} Td (Grafik 1: Gelir, Gider & Borc ve Net Nakit Akisi) Tj ET`);
+    const c1Top = y - 10;
+    const c1H = 125;
+    const c1Base = c1Top - c1H + 22;
+    ops.push(`0.97 0.98 0.99 rg 0.88 0.91 0.94 RG 40 ${c1Top - c1H} 515 ${c1H} re B`);
+    ops.push(`0.58 0.64 0.72 RG 56 ${c1Base} m 538 ${c1Base} l S`);
+
+    const bars = [
+      { label: "Toplam Gelir", val: metrics.total_income_minor, rgb: "0.06 0.73 0.51" },
+      { label: "Gider & Borc", val: metrics.total_outflow_minor, rgb: "0.15 0.39 0.92" },
+      {
+        label: "Net Nakit Akisi",
+        val: metrics.net_cashflow_minor,
+        rgb: metrics.net_cashflow_minor >= 0 ? "0.06 0.09 0.16" : "0.86 0.15 0.15",
+      },
+    ];
+    const maxV = Math.max(...bars.map((b) => Math.abs(b.val)), 1);
+    const barW = 90;
+    const startX = 95;
+    const stepX = 155;
+    bars.forEach((b, i) => {
+      const bx = startX + i * stepX;
+      const bh = Math.max(8, Math.round((Math.abs(b.val) / maxV) * 76));
+      ops.push(`${b.rgb} rg ${bx} ${c1Base} ${barW} ${bh} re f`);
+      ops.push(`0.06 0.09 0.16 rg BT /F2 8.5 Tf ${bx} ${c1Base + bh + 5} Td (${ascii(formatMinorTR(b.val, metrics.currency))}) Tj ET`);
+      ops.push(`0.20 0.25 0.33 rg BT /F1 8.5 Tf ${bx} ${c1Base - 13} Td (${ascii(b.label)}) Tj ET`);
+    });
+
+    y = c1Top - c1H - 22;
+
+    // --- Chart 2: Horizontal Category Distribution Bar Chart ---
+    const topCats = metrics.categories.slice(0, 7);
+    if (topCats.length > 0) {
+      ops.push(`0.06 0.09 0.16 rg BT /F2 11 Tf 40 ${y} Td (Grafik 2: Kategori Harcama Dagilimi) Tj ET`);
+      const rowH = 22;
+      const panelH = topCats.length * rowH + 18;
+      const panelBottom = y - 10 - panelH;
+      ops.push(`0.97 0.98 0.99 rg 0.88 0.91 0.94 RG 40 ${panelBottom} 515 ${panelH} re B`);
+
+      const palette = [
+        "0.12 0.23 0.54",
+        "0.15 0.39 0.92",
+        "0.05 0.65 0.91",
+        "0.06 0.73 0.51",
+        "0.96 0.62 0.04",
+        "0.55 0.36 0.96",
+        "0.93 0.28 0.60",
+      ];
+      const maxCat = Math.max(...topCats.map((c) => c.total_minor), 1);
+      topCats.forEach((c, idx) => {
+        const ry = y - 28 - idx * rowH;
+        const trackW = 220;
+        const fillW = Math.max(6, Math.round((c.total_minor / maxCat) * trackW));
+        ops.push(`0.12 0.16 0.23 rg BT /F1 8.5 Tf 50 ${ry + 2} Td (${ascii(c.category_name_tr).slice(0, 22)}) Tj ET`);
+        ops.push(`0.89 0.91 0.94 rg 195 ${ry} ${trackW} 10 re f`);
+        ops.push(`${palette[idx % palette.length]} rg 195 ${ry} ${fillW} 10 re f`);
+        const valTxt = `${formatMinorTR(c.total_minor, metrics.currency)} (%${c.share_of_expense_pct.toFixed(1)})`;
+        ops.push(`0.06 0.09 0.16 rg BT /F2 8 Tf 425 ${ry + 2} Td (${ascii(valTxt)}) Tj ET`);
+      });
+      y = panelBottom - 22;
+    }
+  }
+
+  // Disclaimer Box at bottom
+  const boxY = Math.max(36, y - 24);
+  ops.push(`0.99 0.95 0.78 rg 0.96 0.62 0.04 RG 40 ${boxY} 515 26 re B`);
+  ops.push(`0.47 0.21 0.06 rg BT /F1 8 Tf 48 ${boxY + 10} Td (YASAL UYARI: Bu rapor finansal farkindalik ve egitim amaclidir; lisansli finansal danismanlik degildir.) Tj ET`);
+
+  const stream = ops.join("\n");
   const objs = [
     "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
     "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
-    "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj",
+    "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >> endobj",
     "4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj",
-    `5 0 obj << /Length ${Buffer.byteLength(textOps, "utf8")} >> stream\n${textOps}\nendstream endobj`,
+    "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj",
+    `6 0 obj << /Length ${Buffer.byteLength(stream, "utf8")} >> stream\n${stream}\nendstream endobj`,
   ];
 
   let pdf = "%PDF-1.4\n";
