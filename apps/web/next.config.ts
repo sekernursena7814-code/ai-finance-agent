@@ -1,9 +1,10 @@
 import type { NextConfig } from "next";
 
-const backendBaseUrl = process.env.BACKEND_BASE_URL || "http://127.0.0.1:8000";
+const backendBaseUrl = process.env.BACKEND_BASE_URL?.trim();
 
 const nextConfig: NextConfig = {
   async rewrites() {
+    if (!backendBaseUrl) return [];
     return [
       {
         source: "/api/v1/:path*",
