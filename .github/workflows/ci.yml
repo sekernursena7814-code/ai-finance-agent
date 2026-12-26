@@ -1,0 +1,50 @@
+name: AI Finance Agent CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  backend:
+    name: Backend Lint, Security & 50-Case Eval Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/ai-backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi "uvicorn[standard]" pydantic pydantic-settings httpx fpdf2 python-multipart pytest ruff
+      - name: Ruff lint
+        run: ruff check app tests
+      - name: Pytest (Unit, Security, IDOR, CSV, PDF & 50-Case Turkish Eval)
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: pytest -v
+
+  frontend:
+    name: Frontend Typecheck, Tests & Production Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm ci || npm install
+      - name: TypeScript strict check
+        run: npm run typecheck
+      - name: Frontend unit tests
+        run: node --test tests/formatters.test.mjs
+      - name: Next.js production build
+        run: npm run build
