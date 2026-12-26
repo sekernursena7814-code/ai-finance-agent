@@ -5,7 +5,12 @@ import path from "path";
 import { NextRequest, NextResponse } from "next/server";
 import {
   attachSessionCookie,
+  attachVaultCookie,
+  AUTH_VAULT_COOKIE,
   COOKIE_NAME,
+  DATA_VAULT_COOKIE,
+  decryptVaultCookie,
+  encryptVaultCookie,
   getSessionFromRequest,
   hashPassword,
   isCsvFormulaAttempt,
@@ -97,9 +102,16 @@ interface Store {
   reports: StoredReport[];
 }
 
+interface DataVault {
+  transactions: StoredTx[];
+  budgets: StoredBudget[];
+  goals: StoredGoal[];
+  reports: StoredReport[];
+}
+
 const STORE_FILE = path.join(os.tmpdir(), "aifa-vercel-store.json");
 
-function readStore(): Store {
+function readTmpStore(): Store {
   try {
     if (fs.existsSync(STORE_FILE)) {
       return JSON.parse(fs.readFileSync(STORE_FILE, "utf8")) as Store;
@@ -110,12 +122,65 @@ function readStore(): Store {
   return { users: [], transactions: [], budgets: [], goals: [], jobs: [], reports: [] };
 }
 
-function writeStore(store: Store): void {
+function writeTmpStore(store: Store): void {
   try {
     fs.writeFileSync(STORE_FILE, JSON.stringify(store), "utf8");
   } catch {
     // ignore tmp write errors
   }
+}
+
+/**
+ * Hydrates the store by merging persistent AES-256-GCM HttpOnly vault cookies
+ * with warm serverless /tmp cache so accounts & data survive every Vercel cold start.
+ */
+function hydrateStoreFromRequest(req: NextRequest): Store {
+  const store = readTmpStore();
+
+  const vaultUsers = decryptVaultCookie<StoredUser[]>(req.cookies.get(AUTH_VAULT_COOKIE)?.value) || [];
+  for (const vu of vaultUsers) {
+    if (!store.users.some((u) => u.id === vu.id || u.email === vu.email)) {
+      store.users.push(vu);
+    }
+  }
+
+  const vaultData = decryptVaultCookie<DataVault>(req.cookies.get(DATA_VAULT_COOKIE)?.value);
+  if (vaultData) {
+    for (const tx of vaultData.transactions || []) {
+      if (!store.transactions.some((t) => t.id === tx.id)) store.transactions.push(tx);
+    }
+    for (const b of vaultData.budgets || []) {
+      if (!store.budgets.some((x) => x.id === b.id)) store.budgets.push(b);
+    }
+    for (const g of vaultData.goals || []) {
+      if (!store.goals.some((x) => x.id === g.id)) store.goals.push(g);
+    }
+    for (const r of vaultData.reports || []) {
+      if (!store.reports.some((x) => x.id === r.id)) store.reports.push(r);
+    }
+  }
+  return store;
+}
+
+function syncAuthVault(res: NextResponse, users: StoredUser[], req: NextRequest): void {
+  const existing = decryptVaultCookie<StoredUser[]>(req.cookies.get(AUTH_VAULT_COOKIE)?.value) || [];
+  const merged = [...existing];
+  for (const u of users) {
+    const idx = merged.findIndex((m) => m.id === u.id || m.email === u.email);
+    if (idx >= 0) merged[idx] = u;
+    else merged.push(u);
+  }
+  attachVaultCookie(res, AUTH_VAULT_COOKIE, encryptVaultCookie(merged.slice(-5)));
+}
+
+function syncDataVault(res: NextResponse, store: Store, uid: string): void {
+  const payload: DataVault = {
+    transactions: store.transactions.filter((t) => t.user_id === uid).slice(0, 40),
+    budgets: store.budgets.filter((b) => b.user_id === uid).slice(0, 20),
+    goals: store.goals.filter((g) => g.user_id === uid).slice(0, 15),
+    reports: store.reports.filter((r) => r.user_id === uid).slice(0, 15),
+  };
+  attachVaultCookie(res, DATA_VAULT_COOKIE, encryptVaultCookie(payload));
 }
 
 function errRes(status: number, message: string, code = `HTTP_${status}`) {
@@ -135,8 +200,9 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     return NextResponse.json({
       status: "ok",
       service: "ai-finance-agent-vercel-api",
-      version: "1.0.0",
+      version: "1.1.0",
       llm_provider: "local_free",
+      persistence: "encrypted-httponly-vault",
       cost_mode: "100% Free Educational Mode (Vercel Serverless)",
     });
   }
@@ -146,7 +212,7 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     return NextResponse.json(DEFAULT_CATEGORIES);
   }
 
-  const store = readStore();
+  const store = hydrateStoreFromRequest(req);
 
   // Auth: Register
   if (method === "POST" && route === "/auth/register") {
@@ -154,7 +220,9 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     const email = String(body?.email || "").trim().toLowerCase();
     const password = String(body?.password || "");
     const full_name = String(body?.full_name || "").trim();
-    const preferred_currency = (["TRY", "USD", "EUR"].includes(body?.preferred_currency) ? body.preferred_currency : "TRY") as "TRY" | "USD" | "EUR";
+    const preferred_currency = (
+      ["TRY", "USD", "EUR"].includes(body?.preferred_currency) ? body.preferred_currency : "TRY"
+    ) as "TRY" | "USD" | "EUR";
     const ai_processing_consent = Boolean(body?.ai_processing_consent ?? true);
 
     if (!email || !email.includes("@") || password.length < 8) {
@@ -175,7 +243,7 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       created_at: new Date().toISOString(),
     };
     store.users.push(user);
-    writeStore(store);
+    writeTmpStore(store);
 
     const publicUser = {
       id: user.id,
@@ -189,6 +257,7 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     const token = signSession({ sub: user.id, ...publicUser });
     const res = NextResponse.json({ user: publicUser, access_token: token, token_type: "bearer" }, { status: 201 });
     attachSessionCookie(res, token);
+    syncAuthVault(res, [user], req);
     return res;
   }
 
@@ -213,10 +282,11 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     const token = signSession({ sub: user.id, ...publicUser });
     const res = NextResponse.json({ user: publicUser, access_token: token, token_type: "bearer" });
     attachSessionCookie(res, token);
+    syncAuthVault(res, [user], req);
     return res;
   }
 
-  // Auth: Logout
+  // Auth: Logout (clears only active session cookie; keeps encrypted account/data vault intact!)
   if (method === "POST" && route === "/auth/logout") {
     const res = NextResponse.json({ message: "Oturum güvenli şekilde kapatıldı." });
     res.cookies.delete(COOKIE_NAME);
@@ -251,18 +321,26 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       id: uid,
       email: stored?.email ?? session.email,
       full_name: typeof body.full_name === "string" ? body.full_name.trim() : stored?.full_name ?? session.full_name,
-      preferred_currency: (["TRY", "USD", "EUR"].includes(body.preferred_currency) ? body.preferred_currency : stored?.preferred_currency ?? session.preferred_currency) as "TRY" | "USD" | "EUR",
+      preferred_currency: (
+        ["TRY", "USD", "EUR"].includes(body.preferred_currency)
+          ? body.preferred_currency
+          : stored?.preferred_currency ?? session.preferred_currency
+      ) as "TRY" | "USD" | "EUR",
       timezone: typeof body.timezone === "string" ? body.timezone : stored?.timezone ?? session.timezone,
-      ai_processing_consent: typeof body.ai_processing_consent === "boolean" ? body.ai_processing_consent : stored?.ai_processing_consent ?? session.ai_processing_consent,
+      ai_processing_consent:
+        typeof body.ai_processing_consent === "boolean"
+          ? body.ai_processing_consent
+          : stored?.ai_processing_consent ?? session.ai_processing_consent,
       created_at: stored?.created_at ?? session.created_at,
     };
     if (stored) {
       Object.assign(stored, updated);
-      writeStore(store);
+      writeTmpStore(store);
     }
     const token = signSession({ sub: uid, ...updated });
     const res = NextResponse.json(updated);
     attachSessionCookie(res, token);
+    if (stored) syncAuthVault(res, [stored], req);
     return res;
   }
 
@@ -272,7 +350,9 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       transactions: store.transactions.filter((t) => t.user_id === uid),
       budgets: store.budgets.filter((b) => b.user_id === uid),
       savings_goals: store.goals.filter((g) => g.user_id === uid),
-      analysis_jobs: store.jobs.filter((j) => j.user_id === uid).map((j) => ({ id: j.id, status: j.status, created_at: j.created_at })),
+      analysis_jobs: store.jobs
+        .filter((j) => j.user_id === uid)
+        .map((j) => ({ id: j.id, status: j.status, created_at: j.created_at })),
     });
   }
 
@@ -283,9 +363,18 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     store.goals = store.goals.filter((g) => g.user_id !== uid);
     store.jobs = store.jobs.filter((j) => j.user_id !== uid);
     store.reports = store.reports.filter((r) => r.user_id !== uid);
-    writeStore(store);
+    writeTmpStore(store);
     const res = NextResponse.json({ message: "Hesabınız ve tüm finansal verileriniz kalıcı olarak silindi." });
     res.cookies.delete(COOKIE_NAME);
+    const remainingUsers = (decryptVaultCookie<StoredUser[]>(req.cookies.get(AUTH_VAULT_COOKIE)?.value) || []).filter(
+      (u) => u.id !== uid
+    );
+    if (remainingUsers.length > 0) {
+      attachVaultCookie(res, AUTH_VAULT_COOKIE, encryptVaultCookie(remainingUsers));
+    } else {
+      res.cookies.delete(AUTH_VAULT_COOKIE);
+    }
+    res.cookies.delete(DATA_VAULT_COOKIE);
     return res;
   }
 
@@ -324,7 +413,10 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       goal_target_minor,
       goal_current_minor,
       goal_progress_pct: goal_target_minor > 0 ? Math.min(100, Math.round((goal_current_minor * 1000) / goal_target_minor) / 10) : 0,
-      monthly_series: Object.entries(monthlyMap).sort((a, b) => a[0].localeCompare(b[0])).slice(-6).map(([month, v]) => ({ month, ...v })),
+      monthly_series: Object.entries(monthlyMap)
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .slice(-6)
+        .map(([month, v]) => ({ month, ...v })),
       recent_transactions: userTxs.slice(0, 8).map((t) => ({
         ...t,
         category_name_tr: CAT_MAP.get(t.category_slug)?.name_tr || "Diğer",
@@ -339,8 +431,8 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     const search = (req.nextUrl.searchParams.get("search") || "").trim().toLowerCase();
     const list = store.transactions
       .filter((t) => t.user_id === uid)
-      .filter((t) => (!typeFilter || t.type === typeFilter))
-      .filter((t) => (!search || t.description.toLowerCase().includes(search)))
+      .filter((t) => !typeFilter || t.type === typeFilter)
+      .filter((t) => !search || t.description.toLowerCase().includes(search))
       .map((t) => ({ ...t, category_name_tr: CAT_MAP.get(t.category_slug)?.name_tr || "Diğer" }));
     return NextResponse.json(list);
   }
@@ -364,8 +456,13 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       created_at: new Date().toISOString(),
     };
     store.transactions.unshift(tx);
-    writeStore(store);
-    return NextResponse.json({ ...tx, category_name_tr: CAT_MAP.get(tx.category_slug)?.name_tr || "Diğer" }, { status: 201 });
+    writeTmpStore(store);
+    const res = NextResponse.json(
+      { ...tx, category_name_tr: CAT_MAP.get(tx.category_slug)?.name_tr || "Diğer" },
+      { status: 201 }
+    );
+    syncDataVault(res, store, uid);
+    return res;
   }
 
   if (method === "DELETE" && route.startsWith("/transactions/")) {
@@ -373,8 +470,10 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     const before = store.transactions.length;
     store.transactions = store.transactions.filter((t) => !(t.id === id && t.user_id === uid));
     if (store.transactions.length === before) return errRes(404, "İşlem bulunamadı.");
-    writeStore(store);
-    return NextResponse.json({ message: "İşlem silindi." });
+    writeTmpStore(store);
+    const res = NextResponse.json({ message: "İşlem silindi." });
+    syncDataVault(res, store, uid);
+    return res;
   }
 
   // CSV Preview & Confirm
@@ -394,7 +493,9 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     for (let i = 1; i < lines.length; i++) {
       const cols = lines[i].split(",").map((c) => c.trim());
       const row: Record<string, string> = {};
-      headers.forEach((h, idx) => { row[h] = cols[idx] || ""; });
+      headers.forEach((h, idx) => {
+        row[h] = cols[idx] || "";
+      });
       const desc = row.description || row.aciklama || row["açıklama"] || "";
       const amt = row.amount || row.tutar || "";
       if (isCsvFormulaAttempt(desc)) {
@@ -415,7 +516,12 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
         occurred_at: (row.date || row.tarih || today).slice(0, 10),
       });
     }
-    return NextResponse.json({ filename: file.name, total_rows: valid_rows.length + invalid_rows.length, valid_rows, invalid_rows });
+    return NextResponse.json({
+      filename: file.name,
+      total_rows: valid_rows.length + invalid_rows.length,
+      valid_rows,
+      invalid_rows,
+    });
   }
 
   if (method === "POST" && route === "/transactions/csv/confirm") {
@@ -424,8 +530,17 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     let skipped = 0;
     for (const it of body.items || []) {
       const desc = sanitizeCsvCell(String(it.description || ""));
-      const dup = store.transactions.some((t) => t.user_id === uid && t.description === desc && t.amount_minor === it.amount_minor && t.occurred_at === it.occurred_at);
-      if (dup) { skipped++; continue; }
+      const dup = store.transactions.some(
+        (t) =>
+          t.user_id === uid &&
+          t.description === desc &&
+          t.amount_minor === it.amount_minor &&
+          t.occurred_at === it.occurred_at
+      );
+      if (dup) {
+        skipped++;
+        continue;
+      }
       store.transactions.unshift({
         id: crypto.randomUUID(),
         user_id: uid,
@@ -441,8 +556,10 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       });
       imported++;
     }
-    writeStore(store);
-    return NextResponse.json({ imported_count: imported, skipped_duplicates: skipped });
+    writeTmpStore(store);
+    const res = NextResponse.json({ imported_count: imported, skipped_duplicates: skipped });
+    syncDataVault(res, store, uid);
+    return res;
   }
 
   // Budgets
@@ -452,7 +569,13 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       .filter((b) => b.user_id === uid && b.period_month === month)
       .map((b) => {
         const spent = store.transactions
-          .filter((t) => t.user_id === uid && t.category_slug === b.category_slug && t.type !== "income" && t.occurred_at.startsWith(month))
+          .filter(
+            (t) =>
+              t.user_id === uid &&
+              t.category_slug === b.category_slug &&
+              t.type !== "income" &&
+              t.occurred_at.startsWith(month)
+          )
           .reduce((a, t) => a + t.amount_minor, 0);
         return {
           ...b,
@@ -467,7 +590,9 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
   if (method === "POST" && route === "/budgets") {
     const body = await req.json().catch(() => null);
     if (!body || !body.category_slug || !body.limit_minor) return errRes(422, "Geçersiz bütçe bilgisi.");
-    const existing = store.budgets.find((b) => b.user_id === uid && b.category_slug === body.category_slug && b.period_month === body.period_month);
+    const existing = store.budgets.find(
+      (b) => b.user_id === uid && b.category_slug === body.category_slug && b.period_month === body.period_month
+    );
     if (existing) {
       existing.limit_minor = body.limit_minor;
     } else {
@@ -480,15 +605,19 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
         currency: body.currency || "TRY",
       });
     }
-    writeStore(store);
-    return NextResponse.json({ ok: true }, { status: 201 });
+    writeTmpStore(store);
+    const res = NextResponse.json({ ok: true }, { status: 201 });
+    syncDataVault(res, store, uid);
+    return res;
   }
 
   if (method === "DELETE" && route.startsWith("/budgets/")) {
     const id = segments[1];
     store.budgets = store.budgets.filter((b) => !(b.id === id && b.user_id === uid));
-    writeStore(store);
-    return NextResponse.json({ message: "Bütçe silindi." });
+    writeTmpStore(store);
+    const res = NextResponse.json({ message: "Bütçe silindi." });
+    syncDataVault(res, store, uid);
+    return res;
   }
 
   // Goals
@@ -498,7 +627,8 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       .map((g) => ({
         ...g,
         remaining_minor: Math.max(0, g.target_minor - g.current_minor),
-        progress_pct: g.target_minor > 0 ? Math.min(100, Math.round((g.current_minor * 1000) / g.target_minor) / 10) : 0,
+        progress_pct:
+          g.target_minor > 0 ? Math.min(100, Math.round((g.current_minor * 1000) / g.target_minor) / 10) : 0,
       }));
     return NextResponse.json(list);
   }
@@ -516,15 +646,19 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       target_date: body.target_date || null,
     };
     store.goals.unshift(goal);
-    writeStore(store);
-    return NextResponse.json(goal, { status: 201 });
+    writeTmpStore(store);
+    const res = NextResponse.json(goal, { status: 201 });
+    syncDataVault(res, store, uid);
+    return res;
   }
 
   if (method === "DELETE" && route.startsWith("/goals/")) {
     const id = segments[1];
     store.goals = store.goals.filter((g) => !(g.id === id && g.user_id === uid));
-    writeStore(store);
-    return NextResponse.json({ message: "Hedef silindi." });
+    writeTmpStore(store);
+    const res = NextResponse.json({ message: "Hedef silindi." });
+    syncDataVault(res, store, uid);
+    return res;
   }
 
   // Analysis
@@ -535,8 +669,15 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     const currency = ["TRY", "USD", "EUR"].includes(body?.currency) ? body.currency : "TRY";
     const jobId = crypto.randomUUID();
     const result = runLocalAnalysisPipeline(jobId, text, currency);
-    store.jobs.unshift({ id: jobId, user_id: uid, status: result.status, currency, result, created_at: new Date().toISOString() });
-    writeStore(store);
+    store.jobs.unshift({
+      id: jobId,
+      user_id: uid,
+      status: result.status,
+      currency,
+      result,
+      created_at: new Date().toISOString(),
+    });
+    writeTmpStore(store);
     return NextResponse.json(result, { status: 201 });
   }
 
@@ -548,7 +689,7 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     const result = runLocalAnalysisPipeline(jobId, String(body.additional_text || ""), job.currency);
     job.result = result;
     job.status = result.status;
-    writeStore(store);
+    writeTmpStore(store);
     return NextResponse.json(result);
   }
 
@@ -573,8 +714,10 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       });
       saved++;
     }
-    writeStore(store);
-    return NextResponse.json({ saved_count: saved, message: `${saved} işlem hesabınıza kaydedildi.` });
+    writeTmpStore(store);
+    const res = NextResponse.json({ saved_count: saved, message: `${saved} işlem hesabınıza kaydedildi.` });
+    syncDataVault(res, store, uid);
+    return res;
   }
 
   if (method === "PATCH" && segments[0] === "recommendations" && segments[1]) {
@@ -601,30 +744,33 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       created_at: new Date().toISOString(),
     };
     store.reports.unshift(rep);
-    writeStore(store);
-    return NextResponse.json({ ...rep, download_url: `/api/v1/reports/${rep.id}/download` }, { status: 201 });
+    writeTmpStore(store);
+    const res = NextResponse.json({ ...rep, download_url: `/api/v1/reports/${rep.id}/download` }, { status: 201 });
+    syncDataVault(res, store, uid);
+    return res;
   }
 
   if (method === "GET" && segments[0] === "reports" && segments[2] === "download") {
     const rep = store.reports.find((r) => r.id === segments[1] && r.user_id === uid);
     if (!rep) return errRes(404, "Rapor bulunamadı veya erişim yetkiniz yok.");
     const job = store.jobs.find((j) => j.id === rep.job_id && j.user_id === uid);
-    const m = job?.result.metrics;
+    // Fallback to user's saved transactions if warm /tmp job was evicted
+    const m =
+      job?.result.metrics ??
+      computeMetrics(
+        store.transactions.filter((t) => t.user_id === uid),
+        session.preferred_currency
+      );
     const lines = [
       `Donem: ${rep.period_label} | Olusturulma: ${rep.created_at.slice(0, 10)}`,
       "------------------------------------------------------------",
-      job?.result.executive_summary || "Finansal analiz ozeti.",
+      job?.result.executive_summary ||
+        `Toplam gelir ${formatMinorTR(m.total_income_minor, m.currency)}, toplam cikis ${formatMinorTR(m.total_outflow_minor, m.currency)}, net nakit akisi ${formatMinorTR(m.net_cashflow_minor, m.currency)}.`,
       "",
-      ...(m
-        ? [
-            `Toplam Gelir: ${formatMinorTR(m.total_income_minor, m.currency)}`,
-            `Toplam Cikis: ${formatMinorTR(m.total_outflow_minor, m.currency)}`,
-            `Net Nakit Akisi: ${formatMinorTR(m.net_cashflow_minor, m.currency)}`,
-            `Tasarruf Orani: %${m.savings_rate_pct.toFixed(1)}`,
-          ]
-        : []),
-      "",
-      "YASAL UYARI: Bu cikti egitim ve finansal farkindalik amaclidir; profesyonel finansal danismanlik degildir.",
+      `Toplam Gelir: ${formatMinorTR(m.total_income_minor, m.currency)}`,
+      `Toplam Cikis: ${formatMinorTR(m.total_outflow_minor, m.currency)}`,
+      `Net Nakit Akisi: ${formatMinorTR(m.net_cashflow_minor, m.currency)}`,
+      `Tasarruf Orani: %${m.savings_rate_pct.toFixed(1)}`,
     ];
     const pdfBuf = buildSimplePdfBuffer(`AI Finance Agent - ${rep.title}`, lines, m);
     return new NextResponse(new Uint8Array(pdfBuf), {
@@ -639,8 +785,10 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
   if (method === "DELETE" && route.startsWith("/reports/")) {
     const id = segments[1];
     store.reports = store.reports.filter((r) => !(r.id === id && r.user_id === uid));
-    writeStore(store);
-    return NextResponse.json({ message: "Rapor silindi." });
+    writeTmpStore(store);
+    const res = NextResponse.json({ message: "Rapor silindi." });
+    syncDataVault(res, store, uid);
+    return res;
   }
 
   return errRes(404, "İstenen API uç noktası bulunamadı.");

@@ -1,10 +1,61 @@
 import crypto from "crypto";
+import zlib from "zlib";
 import { NextRequest, NextResponse } from "next/server";
 
 export const COOKIE_NAME = "aifa_session";
+export const AUTH_VAULT_COOKIE = "aifa_vault_auth";
+export const DATA_VAULT_COOKIE = "aifa_vault_data";
 
 function getSecret(): string {
-  return process.env.JWT_SECRET_KEY || process.env.API_INTERNAL_SECRET || "aifa-vercel-educational-signing-key-2026-v1";
+  return (
+    process.env.JWT_SECRET_KEY ||
+    process.env.API_INTERNAL_SECRET ||
+    "aifa-vercel-educational-signing-key-2026-v1"
+  );
+}
+
+function getAesKey(): Buffer {
+  return crypto.createHash("sha256").update(getSecret()).digest();
+}
+
+export function encryptVaultCookie(payload: unknown): string {
+  const json = JSON.stringify(payload);
+  const compressed = zlib.deflateRawSync(Buffer.from(json, "utf8"));
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", getAesKey(), iv);
+  const enc = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, enc]).toString("base64url");
+}
+
+export function decryptVaultCookie<T>(raw: string | undefined): T | null {
+  if (!raw) return null;
+  try {
+    const buf = Buffer.from(raw, "base64url");
+    if (buf.length < 29) return null;
+    const iv = buf.subarray(0, 12);
+    const tag = buf.subarray(12, 28);
+    const enc = buf.subarray(28);
+    const decipher = crypto.createDecipheriv("aes-256-gcm", getAesKey(), iv);
+    decipher.setAuthTag(tag);
+    const compressed = Buffer.concat([decipher.update(enc), decipher.final()]);
+    const json = zlib.inflateRawSync(compressed).toString("utf8");
+    return JSON.parse(json) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function attachVaultCookie(res: NextResponse, name: string, value: string): void {
+  // Respect browser ~4KB cookie limit safely
+  if (Buffer.byteLength(value, "utf8") > 3900) return;
+  res.cookies.set(name, value, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    maxAge: 60 * 60 * 24 * 365, // 1 year persistent across sessions & cold starts
+    path: "/",
+  });
 }
 
 export function hashPassword(password: string): string {
@@ -45,7 +96,7 @@ export interface SessionPayload {
 
 export function signSession(user: Omit<SessionPayload, "exp">): string {
   const header = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const payload = b64url(JSON.stringify({ ...user, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7 }));
+  const payload = b64url(JSON.stringify({ ...user, exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 30 }));
   const sig = crypto.createHmac("sha256", getSecret()).update(`${header}.${payload}`).digest();
   return `${header}.${payload}.${b64url(sig)}`;
 }
@@ -81,7 +132,7 @@ export function attachSessionCookie(res: NextResponse, token: string): void {
     httpOnly: true,
     sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
-    maxAge: 60 * 60 * 24 * 7,
+    maxAge: 60 * 60 * 24 * 30, // 30 days
     path: "/",
   });
 }
